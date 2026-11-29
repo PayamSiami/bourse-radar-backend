@@ -224,26 +224,20 @@ export function buildAdminResources(db: DB) {
             isVisible: { list: true, show: true, filter: true, edit: true },
             type: "number",
           },
-          effective_from: {
+          quarter: {
             isVisible: { list: true, show: true, filter: true, edit: true },
+            type: "select",
+            data: ["Q1", "Q2", "Q3", "Q4"],
           },
-          effective_to: {
+          year: {
             isVisible: { list: true, show: true, filter: true, edit: true },
+            type: "select",
+            data: ["1405", "1404", "1403", "1402"],
           },
         },
-        listProperties: ["symbol", "profit_margin", "effective_from"],
-        showProperties: [
-          "symbol",
-          "profit_margin",
-          "effective_from",
-          "effective_to",
-        ],
-        editProperties: [
-          "symbol",
-          "profit_margin",
-          "effective_from",
-          "effective_to",
-        ],
+        listProperties: ["symbol", "profit_margin", "quarter", "year"],
+        showProperties: ["symbol", "profit_margin", "quarter", "year"],
+        editProperties: ["symbol", "profit_margin", "quarter", "year"],
         actions: {
           new: { isAccessible: true },
           edit: { isAccessible: true },
