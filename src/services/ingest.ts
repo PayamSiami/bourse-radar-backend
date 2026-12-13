@@ -20,6 +20,7 @@ import {
   codalCooldownRemainingMs,
   type CodalLetter,
   type MonthlyReportResult,
+  type MonthlySalesRow,
 } from "#scrapers/codal";
 
 // Re-exported so routes/services can report throttle state without reaching
@@ -236,11 +237,35 @@ interface FxContext {
   rateRial: number | null;
   quality: FxQualityStatus | null;
   sources: string[] | null;
+  /**
+   * Convert an amount expressed in MILLIONS of Rial to USD.
+   *
+   * Both the `*_million_rial` and the `*_rial` columns on monthly_sales hold
+   * millions of Rial (Codal reports in million-Rial units), so the value is
+   * scaled by 1e6 to reach Rial before dividing by the Rial/USD rate.
+   */
   toUsd: (rialMillions: number | null) => number | null;
 }
 
 async function resolveFxContext(sql: PostgresDb): Promise<FxContext> {
-  const fxRate = await getFxRateForDate(sql, null).catch(() => null);
+  let fxRate = await getFxRateForDate(sql, null).catch(() => null);
+
+  // Archive/backfill runs never execute Phase 0, so on a database whose
+  // fx_rates table is empty every `toUsd()` returned null and the *_usd
+  // columns were written NULL. Seed the rate on demand instead.
+  if (!fxRate) {
+    try {
+      await syncFxRates(sql);
+      fxRate = await getFxRateForDate(sql, null).catch(() => null);
+    } catch (e: unknown) {
+      console.warn(
+        `  ⚠ FX context unavailable, USD columns will be NULL: ${
+          e instanceof Error ? e.message : String(e)
+        }`,
+      );
+    }
+  }
+
   const rateRial = fxRate?.rateRial ?? null;
   return {
     rateRial,
@@ -258,17 +283,31 @@ async function resolveFxContext(sql: PostgresDb): Promise<FxContext> {
 // and ingestArchiveForSymbol (this is the de-duplicated core).
 // ═══════════════════════════════════════════════════════════════
 
+interface MonthlySalesDetail {
+  periodEnd: string | null;
+  goods: MonthlySalesRow[];
+  totals: MonthlySalesRow[];
+  monthlySalesTotal: number | null;
+  ytdSalesTotal: number | null;
+  priorYtdSalesTotal: number | null;
+  domesticMonthly: number | null;
+  exportMonthly: number | null;
+  serviceMonthly: number | null;
+}
+
 interface MonthlySalesUpsert {
   symbol: string;
   monthEnd: string; // ISO Gregorian
   salesAmount: number;
   reportUrl: string;
-  detail: unknown;
+  detail: MonthlySalesDetail | null;
   ytdTotal: number | null;
   ytdPriorYear: number | null;
   domesticRial: number | null;
   exportRial: number | null;
   serviceRial: number | null;
+  /** Promote detail-period-end to a real column so AdminJS can read it. */
+  periodEnd: string | null; // ISO Gregorian "YYYY-MM-DD"
 }
 
 async function upsertMonthlySalesRow(
@@ -277,19 +316,26 @@ async function upsertMonthlySalesRow(
   r: MonthlySalesUpsert,
 ): Promise<void> {
   await sql`
-    INSERT INTO monthly_sales (symbol, month_end, sales_amount, is_estimated, source_url, fetched_at, detail,
+    INSERT INTO monthly_sales (symbol, month_end, sales_amount_million_rial, sales_amount, is_estimated, source_url, fetched_at, detail,
                                sales_usd, domestic_usd, export_usd, service_usd,
                                ytd_total_usd, ytd_prior_year_usd,
+                               ytd_total_rial, prior_ytd_total_rial,
+                               period_end_date,
                                fx_rate_rial, fx_quality, fx_sources)
     VALUES (
-      ${r.symbol}, ${r.monthEnd}, ${r.salesAmount}, false, ${r.reportUrl}, NOW(),
+      ${r.symbol}, ${r.monthEnd}, ${r.salesAmount},
+      ${r.salesAmount * 1_000_000},
+      false, ${r.reportUrl}, NOW(),
       ${JSON.stringify(r.detail ?? null)}::jsonb,
       ${fx.toUsd(r.salesAmount)}, ${fx.toUsd(r.domesticRial)},
       ${fx.toUsd(r.exportRial)}, ${fx.toUsd(r.serviceRial)},
       ${fx.toUsd(r.ytdTotal)}, ${fx.toUsd(r.ytdPriorYear)},
+      ${r.ytdTotal}, ${r.ytdPriorYear},
+      ${r.periodEnd},
       ${fx.rateRial}, ${fx.quality}, ${fx.sources}
     )
     ON CONFLICT (symbol, month_end) DO UPDATE SET
+      sales_amount_million_rial = EXCLUDED.sales_amount_million_rial,
       sales_amount = EXCLUDED.sales_amount,
       source_url  = EXCLUDED.source_url,
       fetched_at  = NOW(),
@@ -300,6 +346,9 @@ async function upsertMonthlySalesRow(
       service_usd   = EXCLUDED.service_usd,
       ytd_total_usd       = EXCLUDED.ytd_total_usd,
       ytd_prior_year_usd  = EXCLUDED.ytd_prior_year_usd,
+      ytd_total_rial      = EXCLUDED.ytd_total_rial,
+      prior_ytd_total_rial = EXCLUDED.prior_ytd_total_rial,
+      period_end_date      = EXCLUDED.period_end_date,
       fx_rate_rial  = EXCLUDED.fx_rate_rial,
       fx_quality    = EXCLUDED.fx_quality,
       fx_sources    = EXCLUDED.fx_sources
@@ -519,6 +568,15 @@ export async function syncMonthlySales(
           domesticRial: num(d.domesticMonthly),
           exportRial: num(d.exportMonthly),
           serviceRial: num(d.serviceMonthly),
+          periodEnd: s.periodEnd
+            ? toIsoDate(
+                jalaliToGregorian(
+                  s.periodEnd.jy,
+                  s.periodEnd.jm,
+                  s.periodEnd.jd,
+                ),
+              )
+            : null,
         });
         count++;
         written++;
@@ -1101,15 +1159,14 @@ export async function syncFxRates(sql: PostgresDb): Promise<number> {
   }
 
   await sql`
-    INSERT INTO fx_rates (rate_date, rate_toman, rate_rial, sources, quality, readings, fetched_at)
+    INSERT INTO fx_rates (rate_date, rate_toman, sources, quality, readings, fetched_at)
     VALUES (
-      CURRENT_DATE, ${rate.rateToman}, ${rate.rateRial},
+      CURRENT_DATE, ${rate.rateToman},
       ${Array.from(rate.sources)}::text[], ${rate.quality},
       ${JSON.stringify(rate.readings)}::jsonb, NOW()
     )
     ON CONFLICT (rate_date) DO UPDATE SET
       rate_toman = EXCLUDED.rate_toman,
-      rate_rial  = EXCLUDED.rate_rial,
       sources    = EXCLUDED.sources,
       quality    = EXCLUDED.quality,
       readings   = EXCLUDED.readings,
@@ -1391,6 +1448,15 @@ export async function ingestArchiveForSymbol(
         domesticRial: num(d.domesticMonthly),
         exportRial: num(d.exportMonthly),
         serviceRial: num(d.serviceMonthly),
+        periodEnd: full.periodEnd
+          ? toIsoDate(
+              jalaliToGregorian(
+                full.periodEnd.jy,
+                full.periodEnd.jm,
+                full.periodEnd.jd,
+              ),
+            )
+          : null,
       });
       rowsUpserted++;
     } catch (e: unknown) {

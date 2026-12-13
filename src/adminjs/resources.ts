@@ -255,174 +255,124 @@ export function buildAdminResources(db: DB) {
           icon: "Calendar",
         },
         properties: {
-          id: {
-            isVisible: {
-              list: true,
-              show: true,
-              filter: true,
-              edit: false,
-            },
-          },
-
+          // monthly_sales has NO `id` column — its primary key is the
+          // composite (symbol, month_end). Declaring `id` here made AdminJS
+          // resolve a property that does not exist, which broke the record
+          // identity used by show/edit/delete.
           symbol: {
-            isVisible: {
-              list: true,
-              show: true,
-              filter: true,
-              edit: true,
-            },
+            isVisible: { list: true, show: true, filter: true, edit: true },
             reference: "stocks",
           },
 
           month_end: {
-            isVisible: {
-              list: true,
-              show: true,
-              filter: true,
-              edit: true,
-            },
+            isVisible: { list: true, show: true, filter: true, edit: true },
+            type: "date",
+          },
+
+          period_end_date: {
+            // Jalali period end exactly as Codal reports it ("1405/08/30").
+            // Stored as TEXT (not DATE), so the AdminJS type must be string.
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            type: "string",
           },
 
           sales_amount_million_rial: {
-            isVisible: {
-              list: true,
-              show: true,
-              filter: true,
-              edit: true,
-            },
+            // Canonical monthly sales figure — in MILLIONS of Rial, despite
+            // the *_usd columns being derived from it via fx.toUsd().
+            isVisible: { list: true, show: true, filter: true, edit: true },
             type: "number",
           },
 
+          // Rial figure derived from sales_amount_million_rial (×1e6).
+          // Redundant with the column above, so keep it out of the list.
+          sales_amount: {
+            isVisible: { list: false, show: true, filter: false, edit: false },
+            type: "number",
+          },
+
+          ytd_total_rial: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            type: "number",
+          },
+
+          prior_ytd_total_rial: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            type: "number",
+          },
+
+          // ── Ingest-computed columns: read-only in the dashboard ──────────
           sales_usd: {
-            isVisible: {
-              list: true,
-              show: true,
-              filter: true,
-              edit: true,
-            },
+            isVisible: { list: true, show: true, filter: true, edit: false },
             type: "number",
           },
 
           domestic_usd: {
-            isVisible: {
-              list: false,
-              show: true,
-              filter: true,
-              edit: true,
-            },
+            isVisible: { list: false, show: true, filter: true, edit: false },
             type: "number",
           },
 
           export_usd: {
-            isVisible: {
-              list: false,
-              show: true,
-              filter: true,
-              edit: true,
-            },
+            isVisible: { list: false, show: true, filter: true, edit: false },
             type: "number",
           },
 
           service_usd: {
-            isVisible: {
-              list: false,
-              show: true,
-              filter: true,
-              edit: true,
-            },
+            isVisible: { list: false, show: true, filter: true, edit: false },
             type: "number",
           },
 
           ytd_total_usd: {
-            isVisible: {
-              list: false,
-              show: true,
-              filter: true,
-              edit: true,
-            },
+            isVisible: { list: false, show: true, filter: true, edit: false },
             type: "number",
           },
 
           ytd_prior_year_usd: {
-            isVisible: {
-              list: false,
-              show: true,
-              filter: true,
-              edit: true,
-            },
+            isVisible: { list: false, show: true, filter: true, edit: false },
             type: "number",
           },
 
           fx_rate_rial: {
-            isVisible: {
-              list: false,
-              show: true,
-              filter: true,
-              edit: true,
-            },
+            isVisible: { list: false, show: true, filter: true, edit: false },
             type: "number",
           },
 
           fx_quality: {
-            isVisible: {
-              list: false,
-              show: true,
-              filter: true,
-              edit: true,
-            },
+            isVisible: { list: false, show: true, filter: true, edit: false },
           },
 
+          // text[] column — AdminJS cannot edit an array, and a malformed
+          // value here would corrupt the FX provenance record.
           fx_sources: {
-            isVisible: {
-              list: false,
-              show: true,
-              filter: true,
-              edit: true,
-            },
+            isVisible: { list: false, show: true, filter: false, edit: false },
           },
 
           is_estimated: {
-            isVisible: {
-              list: true,
-              show: true,
-              filter: true,
-              edit: true,
-            },
+            isVisible: { list: true, show: true, filter: true, edit: true },
             type: "boolean",
           },
 
           source_url: {
-            isVisible: {
-              list: true,
-              show: true,
-              filter: true,
-              edit: true,
-            },
+            isVisible: { list: false, show: true, filter: false, edit: true },
           },
 
+          // Raw Codal JSON blob (goods/totals rows). Useful to read,
+          // but editing it by hand would desync the promoted columns.
           detail: {
-            isVisible: {
-              list: false,
-              show: true,
-              filter: false,
-              edit: true,
-            },
+            isVisible: { list: false, show: true, filter: false, edit: false },
           },
 
           fetched_at: {
-            isVisible: {
-              list: true,
-              show: true,
-              filter: true,
-              edit: true,
-            },
+            isVisible: { list: false, show: true, filter: true, edit: false },
           },
         },
 
         listProperties: [
           "symbol",
           "month_end",
+          "period_end_date",
           "sales_amount_million_rial",
+          "ytd_total_rial",
+          "prior_ytd_total_rial",
           "sales_usd",
           "is_estimated",
         ],
@@ -430,7 +380,11 @@ export function buildAdminResources(db: DB) {
         showProperties: [
           "symbol",
           "month_end",
+          "period_end_date",
           "sales_amount_million_rial",
+          "sales_amount",
+          "ytd_total_rial",
+          "prior_ytd_total_rial",
           "sales_usd",
           "domestic_usd",
           "export_usd",
@@ -442,21 +396,17 @@ export function buildAdminResources(db: DB) {
           "fx_sources",
           "is_estimated",
           "source_url",
+          // "detail",
+          "fetched_at",
         ],
 
+        // Only fields a human should ever hand-edit. Everything else is
+        // written by the Codal ingest and would be overwritten next run.
         editProperties: [
           "symbol",
           "month_end",
+          "period_end_date",
           "sales_amount_million_rial",
-          "sales_usd",
-          "domestic_usd",
-          "export_usd",
-          "service_usd",
-          "ytd_total_usd",
-          "ytd_prior_year_usd",
-          "fx_rate_rial",
-          "fx_quality",
-          "fx_sources",
           "is_estimated",
           "source_url",
         ],
