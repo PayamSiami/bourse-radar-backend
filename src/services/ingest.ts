@@ -11,10 +11,12 @@ import {
   fetchLatestQuarterlyFinancials,
   closeBrowser,
   searchLetters,
+  searchLettersDirect,
   filterMonthlySalesLetters,
   fetchReportHtml,
   extractMonthlySalesFull,
   extractJalaliPeriodEnd,
+  findIssuerBalanceSheet,
   isCodalCoolingDown,
   codalThrottleStatus,
   codalCooldownRemainingMs,
@@ -806,6 +808,122 @@ export async function syncQuarterlyFinancials(
   return count;
 }
 // ─────────────────────────────────────────────────────────────────────────
+// Phase 3b: Balance sheets (enables P/B)
+// ─────────────────────────────────────────────────────────────────────────
+/**
+ * Codal paginates search results at 20 letters per page. The issuer's own
+ * statement can sit behind earlier subsidiary filings, so a few pages are
+ * scanned before giving up.
+ */
+const MAX_BALANCE_SHEET_PAGES = 4;
+
+/**
+ * Persist Codal balance-sheet figures for each symbol.
+ *
+ * Equity is the denominator of P/B, so a wrong row silently produces a wrong
+ * valuation. Codal publishes subsidiary statements under the same symbol, so
+ * a row is only stored when the printed registered capital matches
+ * `shares_outstanding / 1000` — that is the only reliable proof the statement
+ * belongs to the issuer. Unverified rows are skipped rather than guessed at.
+ *
+ * Values are kept in Codal's native unit (millions of Rial).
+ */
+export async function syncBalanceSheets(
+  sql: PostgresDb,
+  symbols: string[],
+): Promise<number> {
+  let count = 0;
+
+  await mapWithConcurrency(symbols, 2, async (symbol) => {
+    if (isCodalCoolingDown()) return;
+    try {
+      const rows = await sql<{ shares: string | null }[]>`
+        SELECT shares_outstanding::text AS shares
+        FROM stocks WHERE symbol = ${symbol} LIMIT 1
+      `;
+      const shares = Number(rows[0]?.shares ?? 0);
+      // TSETMC share counts are 1,000-Rial par instruments, so the printed
+      // capital (millions of Rial) equals shares / 1000.
+      const expectedCapital = shares > 0 ? shares / 1000 : null;
+
+      // Codal returns 20 letters per page and the issuer's own statement is
+      // not always on page 1 (فولاد's sits on page 3, behind subsidiary
+      // filings), so walk pages until the capital fingerprint matches.
+      let found: Awaited<ReturnType<typeof findIssuerBalanceSheet>> = null;
+      let verified = false;
+
+      for (let page = 1; page <= MAX_BALANCE_SHEET_PAGES; page++) {
+        const letters = await searchLettersDirect(symbol, {
+          LetterType: "6",
+          PageNumber: String(page),
+        });
+        if (letters.length === 0) break;
+
+        found = await findIssuerBalanceSheet(letters, expectedCapital);
+        if (found) {
+          verified =
+            expectedCapital != null &&
+            found.figures.capital != null &&
+            Math.abs(found.figures.capital / expectedCapital - 1) < 0.02;
+          if (verified) break;
+        }
+      }
+
+      if (!found) {
+        console.log(`  [${symbol}] ✗ no balance sheet`);
+        return;
+      }
+
+      const { figures: f, letter } = found;
+      const capitalVerified = verified;
+
+      if (!capitalVerified) {
+        console.log(
+          `  [${symbol}] ✗ issuer statement not found (cap=${f.capital ?? "—"} vs expected=${expectedCapital ?? "—"})`,
+        );
+        return;
+      }
+      if (f.equity == null || f.periodEnd == null) {
+        console.log(`  [${symbol}] ✗ equity/period missing`);
+        return;
+      }
+
+      await sql`
+        INSERT INTO balance_sheets (
+          symbol, period_end, total_assets_million_rial, equity_million_rial,
+          liabilities_million_rial, capital_million_rial, balanced,
+          capital_verified, source_url, fetched_at
+        )
+        VALUES (
+          ${symbol}, ${f.periodEnd}, ${f.totalAssets}, ${f.equity},
+          ${f.liabilities}, ${f.capital}, ${f.balanced},
+          ${capitalVerified}, ${letter.url ? `https://www.codal.ir${letter.url}` : null}, NOW()
+        )
+        ON CONFLICT (symbol, period_end) DO UPDATE SET
+          total_assets_million_rial = EXCLUDED.total_assets_million_rial,
+          equity_million_rial = EXCLUDED.equity_million_rial,
+          liabilities_million_rial = EXCLUDED.liabilities_million_rial,
+          capital_million_rial = EXCLUDED.capital_million_rial,
+          balanced = EXCLUDED.balanced,
+          capital_verified = EXCLUDED.capital_verified,
+          source_url = EXCLUDED.source_url,
+          fetched_at = NOW()
+      `;
+
+      console.log(
+        `  [${symbol}] ✓ ${f.periodEnd} equity=${f.equity}M assets=${f.totalAssets}M`,
+      );
+      count++;
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.log(`  [${symbol}] ✗ ${msg.slice(0, 100)}`);
+    }
+  });
+
+  return count;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
 // Phase 4: Forward P/E
 // ─────────────────────────────────────────────────────────────────────────
 export async function recomputeForwardPe(sql: PostgresDb): Promise<number> {
@@ -1516,6 +1634,7 @@ export async function runFullIngest(
   mcap: number;
   sales: number;
   quarterly: number;
+  balanceSheets: number;
   pe: number;
 }> {
   try {
@@ -1543,6 +1662,9 @@ export async function runFullIngest(
       maxYear,
     );
 
+    console.log("\n=== Phase 3b: Codal balance sheets ===");
+    const balanceSheetCount = await syncBalanceSheets(sql, syms);
+
     console.log("\n=== Phase 4: Forward P/E ===");
     const peCount = await recomputeForwardPe(sql);
 
@@ -1556,6 +1678,7 @@ export async function runFullIngest(
       mcap: mcapCount,
       sales: salesCount,
       quarterly: quarterlyCount,
+      balanceSheets: balanceSheetCount,
       pe: peCount,
     };
   } finally {
