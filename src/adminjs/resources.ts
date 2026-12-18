@@ -770,5 +770,114 @@ export function buildAdminResources(db: DB) {
         },
       },
     },
+
+    // BALANCE SHEETS (Codal) — equity feeds P/B
+    {
+      resource: db.table("balance_sheets"),
+      options: {
+        navigation: {
+          name: "Balance Sheets",
+          icon: "FileText",
+        },
+        properties: {
+          symbol: {
+            isVisible: { list: true, show: true, filter: true, edit: true },
+            reference: "stocks",
+          },
+
+          period_end: {
+            // Jalali date exactly as Codal publishes it (e.g. "1405/06/31").
+            // Stored as TEXT, so it is not sortable as a real date.
+            isVisible: { list: true, show: true, filter: true, edit: true },
+          },
+
+          total_assets_million_rial: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            type: "number",
+            description: "جمع دارایی‌ها — میلیون ریال",
+          },
+
+          equity_million_rial: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            type: "number",
+            description: "جمع حقوق مالکانه — میلیون ریال (مبنای P/B)",
+          },
+
+          liabilities_million_rial: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            type: "number",
+            description: "جمع بدهی‌ها — میلیون ریال",
+          },
+
+          capital_million_rial: {
+            isVisible: { list: false, show: true, filter: true, edit: false },
+            type: "number",
+            description: "سرمایه ثبت‌شده — میلیون ریال",
+          },
+
+          balanced: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            type: "boolean",
+            description: "دارایی = بدهی + حقوق مالکانه",
+          },
+
+          capital_verified: {
+            // True only when printed capital matched shares_outstanding/1000,
+            // proving this is the issuer's statement and not a subsidiary's.
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            type: "boolean",
+            description: "سرمایه با تعداد سهام مطابقت دارد (صورت مالی خود شرکت)",
+          },
+
+          source_url: {
+            isVisible: { list: false, show: true, filter: false, edit: false },
+          },
+
+          fetched_at: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+          },
+        },
+
+        listProperties: [
+          "symbol",
+          "period_end",
+          "total_assets_million_rial",
+          "equity_million_rial",
+          "liabilities_million_rial",
+          "balanced",
+          "capital_verified",
+        ],
+
+        showProperties: [
+          "symbol",
+          "period_end",
+          "total_assets_million_rial",
+          "equity_million_rial",
+          "liabilities_million_rial",
+          "capital_million_rial",
+          "balanced",
+          "capital_verified",
+          "source_url",
+          "fetched_at",
+        ],
+
+        editProperties: [
+          "symbol",
+          "period_end",
+          "total_assets_million_rial",
+          "equity_million_rial",
+          "liabilities_million_rial",
+          "capital_million_rial",
+          "balanced",
+          "capital_verified",
+        ],
+
+        actions: {
+          new: { isAccessible: true },
+          edit: { isAccessible: true },
+          delete: { isAccessible: true },
+        },
+      },
+    },
   ];
 }

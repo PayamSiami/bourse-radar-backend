@@ -655,6 +655,13 @@ export interface CodalLetter {
   hasHtml: boolean;
   hasPdf: boolean;
   hasExcel: boolean;
+  /**
+   * Direct spreadsheet download for the letter. Despite the name and the
+   * `application/ms-excel` content type, Codal serves this as HTML tables
+   * (one <table> per financial statement) — which is what makes a
+   * browser-free balance-sheet scrape possible.
+   */
+  excelUrl: string | null;
 }
 
 export interface QuarterlyFinancials {
@@ -812,6 +819,69 @@ export async function searchLetters(
       hasHtml: Boolean(letter.HasHtml),
       hasPdf: Boolean(letter.HasPdf),
       hasExcel: Boolean(letter.HasExcel),
+      excelUrl:
+        typeof letter.ExcelUrl === "string" && letter.ExcelUrl.trim() !== ""
+          ? letter.ExcelUrl
+          : null,
+    }));
+  });
+}
+
+/**
+ * Search Codal letters without a browser.
+ *
+ * `searchLetters()` drives Codal's search through Playwright, which is needed
+ * for the interactive statement pages but is heavy and unavailable in some
+ * environments. The search endpoint itself is a plain JSON API, so this
+ * variant fetches it directly and returns the identical letter shape.
+ */
+export async function searchLettersDirect(
+  symbol: string,
+  opts: Record<string, unknown> = {},
+): Promise<CodalLetter[]> {
+  const model: Record<string, unknown> = {
+    Symbol: symbol,
+    ...DEFAULT_SEARCH,
+    ...opts,
+  };
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(model)) {
+    if (v === null || v === undefined || v === "") continue;
+    q.append(k, String(v));
+  }
+  const url = `${CODAL_SEARCH}/v2/q?${q.toString()}`;
+
+  return searchLimiter.run(async () => {
+    const res = await fetch(url, { headers: H });
+    if (!res.ok) {
+      throw new CodalHttpError(
+        res.status,
+        `Codal search HTTP ${res.status}: ${url}`,
+        null,
+      );
+    }
+    const body = await res.text();
+    if (looksLikeCaptcha(body)) {
+      throw new CodalHttpError(429, `Codal challenge on search: ${url}`, null);
+    }
+
+    const data = JSON.parse(body) as { Letters?: Record<string, unknown>[] };
+
+    return (data.Letters ?? []).map((letter) => ({
+      tracingNo: Number(letter.TracingNo ?? 0),
+      symbol: String(letter.Symbol ?? ""),
+      companyName: String(letter.CompanyName ?? ""),
+      title: String(letter.Title ?? ""),
+      letterCode: String(letter.LetterCode ?? ""),
+      publishDateTime: String(letter.PublishDateTime ?? ""),
+      url: String(letter.Url ?? ""),
+      hasHtml: Boolean(letter.HasHtml),
+      hasPdf: Boolean(letter.HasPdf),
+      hasExcel: Boolean(letter.HasExcel),
+      excelUrl:
+        typeof letter.ExcelUrl === "string" && letter.ExcelUrl.trim() !== ""
+          ? letter.ExcelUrl
+          : null,
     }));
   });
 }
@@ -1696,3 +1766,302 @@ export async function fetchQuarterlyFinancials(
 }
 
 export { CODAL_SEARCH as API_BASE, CODAL_BASE };
+
+// ═══════════════════════════════════════════════════════════════
+// Balance sheet (صورت وضعیت مالی) — via the letter's spreadsheet link
+// ═══════════════════════════════════════════════════════════════
+// The rendered statement page builds its table client-side, so a plain
+// fetch of Decision.aspx never contains the figures. The letter's
+// ExcelUrl endpoint, however, returns HTML tables covering every
+// statement — including the balance sheet — with no browser required.
+
+/**
+ * Collapse Persian/Arabic letter variants so label matching is
+ * script-insensitive. Banks and insurers label rows with Arabic
+ * ي/ك while manufacturers use Persian ی/ک; without this, one or the
+ * other silently fails to match.
+ */
+function normalizePersian(s: string): string {
+  return s
+    .replace(/[\u064A\u0649]/g, "\u06CC") // ي ى → ی
+    .replace(/\u0643/g, "\u06A9") // ك → ک
+    .replace(/[\u200C\u200F\u200E]/g, " ") // ZWNJ + bidi marks
+    .replace(/\u00A0/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export interface BalanceSheetFigures {
+  /** Total assets (جمع دارایی‌ها), in MILLIONS of Rial — Codal's unit. */
+  totalAssets: number | null;
+  /** Total equity (جمع حقوق مالکانه), in MILLIONS of Rial. */
+  equity: number | null;
+  /** Total liabilities (جمع بدهی‌ها), in MILLIONS of Rial. */
+  liabilities: number | null;
+  /** Equity + liabilities; must equal totalAssets when both parse. */
+  totalEquityAndLiabilities: number | null;
+  /** Registered capital (سرمایه), in MILLIONS of Rial — used to identify the issuer. */
+  capital: number | null;
+  /** Period-end of the newest column, e.g. "1405/06/31". */
+  periodEnd: string | null;
+  /** True when assets === equity + liabilities. */
+  balanced: boolean;
+}
+
+/** Forget a cached context helper for this call — reuse the shared headers. */
+const EXCEL_HEADERS = {
+  "User-Agent": UA,
+  Accept: "*/*",
+  "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8",
+  Referer: "https://www.codal.ir/",
+};
+
+function parseNumericCell(raw: string): number | null {
+  let s = toAsciiDigits(raw).trim();
+  if (!s || s === "-" || s === "—" || s === "--") return null;
+  // Accounting negatives arrive as (1,234) or 1,234-
+  const paren = /^\(.*\)$/.test(s);
+  const trailing = /^-?\d[\d,.\s]*[-]$/.test(s);
+  s = s.replace(/[()\u066C\u060C\u066B,\s]/g, "").replace(/-$/, "");
+  if (!/^-?\d+(?:\.\d+)?$/.test(s)) return null;
+  const n = parseFloat(s);
+  if (!Number.isFinite(n)) return null;
+  return paren || trailing ? -n : n;
+}
+
+function parseHtmlRows(tableHtml: string): string[][] {
+  return [...tableHtml.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)].map((row) =>
+    [...row[1]!.matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi)].map((cell) =>
+      normalizePersian(
+        toAsciiDigits(
+          cell[1]!.replace(/<[^>]+>/g, " ")
+            .replace(/&nbsp;/gi, " ")
+            .replace(/&amp;/gi, "&"),
+        ),
+      ),
+    ),
+  );
+}
+
+/**
+ * Extract total assets / equity from Codal's spreadsheet payload.
+ *
+ * Figures are returned in Codal's native unit — millions of Rial.
+ */
+export function extractBalanceSheet(html: string): BalanceSheetFigures | null {
+  const tables = html.split(/<table/i).slice(1);
+
+  // A letter can carry several balance sheets: the consolidated statement,
+  // the standalone one, and any subsidiary's. Pick the one that satisfies
+  // the accounting identity A = E + L and reports the largest total — the
+  // issuer's consolidated statement is the meaningful one for valuation.
+  let best: BalanceSheetFigures | null = null;
+  let bestKey = -Infinity;
+
+  for (const raw of tables) {
+    const tableHtml = `<table${raw}`;
+    const normalized = normalizePersian(tableHtml);
+    if (!/جمع حقوق مالکانه|جمع حقوق صاحبان سهام/.test(normalized)) continue;
+
+    const rows = parseHtmlRows(tableHtml);
+
+    const findLabelRow = (re: RegExp): string[] | null => {
+      for (const row of rows) {
+        if (re.test(normalizePersian(row[0] ?? ""))) return row;
+      }
+      return null;
+    };
+
+    // "جمع دارایی‌ها" — not the current/non-current subtotals.
+    const assetsRow = findLabelRow(/^جمع دارایی(?:‌|\s)*ها$/);
+    // "جمع حقوق مالکانه" — not "... و بدهی‌ها"; banks/insurers word it
+    // "جمع حقوق صاحبان سهام".
+    const equityRow = findLabelRow(
+      /^جمع حقوق مالکانه$|^جمع حقوق صاحبان سهام$/,
+    );
+    const liabilitiesRow = findLabelRow(/^جمع بدهی(?:‌|\s)*ها$/);
+    const totalRow = findLabelRow(
+      /^جمع حقوق مالکانه و بدهی|^جمع بدهی ها و حقوق مالکانه/,
+    );
+    const capitalRow = findLabelRow(/^سرمایه:?$/);
+
+    if (!assetsRow && !equityRow) continue;
+
+    const firstNumber = (row: string[] | null): number | null => {
+      if (!row) return null;
+      for (const cell of row.slice(1)) {
+        const n = parseNumericCell(cell);
+        if (n !== null) return n;
+      }
+      return null;
+    };
+
+    // The period date does not live in a fixed place across letters:
+    //   some put it inline —  "شرح | به تاریخ 1405/06/31 | تجدید ارائه شده ..."
+    //   others put labels first and dates on the row beneath, where the date
+    //   row has no leading label cell and the column offsets differ:
+    //       row 0: "شرح | دوره منتهی به | تجدید ارائه شده ..."
+    //       row 1: "1405/06/31 | 1404/12/29 | 1404/01/01"
+    // Rather than depend on cell offsets, use the fact that the columns are
+    // always ordered newest → oldest: the newest date in the header block is
+    // the current period. Cells holding nothing but a date win over cells
+    // that merely mention one (e.g. "تغییرات ... منتهی به 1405/06/31").
+    const pickNewest = (full: boolean): string | null => {
+      let best: [number, number, number] | null = null;
+      for (const row of rows.slice(0, 4)) {
+        for (const cell of row) {
+          const t = cell.trim();
+          if (t.length > 40) continue;
+          const m = full
+            ? t.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/)
+            : t.match(/(\d{4})\/(\d{1,2})\/(\d{1,2})/);
+          if (!m) continue;
+          const cand: [number, number, number] = [
+            Number(m[1]),
+            Number(m[2]),
+            Number(m[3]),
+          ];
+          if (!best || cand[0] > best[0] ||
+              (cand[0] === best[0] && (cand[1] > best[1] ||
+              (cand[1] === best[1] && cand[2] > best[2])))) {
+            best = cand;
+          }
+        }
+      }
+      if (!best) return null;
+      return `${best[0]}/${String(best[1]).padStart(2, "0")}/${String(best[2]).padStart(2, "0")}`;
+    };
+    const periodEnd = pickNewest(true) ?? pickNewest(false);
+
+    const totalAssets = firstNumber(assetsRow);
+    const equity = firstNumber(equityRow);
+    const liabilities = firstNumber(liabilitiesRow);
+    const totalEquityAndLiabilities = firstNumber(totalRow);
+
+    const balanced =
+      totalAssets != null &&
+      totalEquityAndLiabilities != null &&
+      Math.abs(totalAssets - totalEquityAndLiabilities) <=
+        Math.max(1, totalAssets * 1e-6);
+
+    const figures: BalanceSheetFigures = {
+      totalAssets,
+      equity,
+      liabilities,
+      totalEquityAndLiabilities,
+      capital: firstNumber(capitalRow),
+      periodEnd,
+      balanced,
+    };
+
+    // Prefer balanced statements, then the largest (consolidated) total.
+    const key =
+      (balanced ? 1e15 : 0) +
+      (equity != null && totalAssets != null && equity <= totalAssets ? 5e14 : 0) +
+      (totalAssets ?? 0);
+
+    if (key > bestKey) {
+      bestKey = key;
+      best = figures;
+    }
+  }
+
+  return best;
+}
+
+/** Download the letter's spreadsheet payload (HTML tables). */
+export async function fetchLetterSpreadsheet(
+  excelUrl: string,
+): Promise<string> {
+  return searchLimiter.run(async () => {
+    const res = await fetch(excelUrl, { headers: EXCEL_HEADERS });
+    if (!res.ok) {
+      throw new CodalHttpError(
+        res.status,
+        `Codal excel HTTP ${res.status}: ${excelUrl}`,
+        null,
+      );
+    }
+    const body = await res.text();
+    if (looksLikeCaptcha(body)) {
+      throw new CodalHttpError(
+        429,
+        `Codal challenge on spreadsheet: ${excelUrl}`,
+        null,
+      );
+    }
+    return body;
+  });
+}
+
+/**
+ * Pick the issuer's own balance sheet out of a symbol's letter list.
+ *
+ * Codal lists subsidiary and parent statements under the same symbol, and
+ * titles repeat, so title keywords cannot identify the issuer. The reliable
+ * fingerprint is the printed registered capital (سرمایه): it equals
+ * shares_outstanding / 1000 for the issuer, and differs for subsidiaries.
+ *
+ * `expectedCapital` is that figure in Codal's units (millions of Rial).
+ * Selection prefers (1) a capital match, (2) a balanced statement, and
+ * (3) the largest total assets — which is the consolidated statement.
+ */
+export async function findIssuerBalanceSheet(
+  letters: CodalLetter[],
+  expectedCapital: number | null,
+  maxCandidates = 24,
+): Promise<{ figures: BalanceSheetFigures; letter: CodalLetter } | null> {
+  const usable = letters.filter(
+    (l) => l.excelUrl != null && !normalizePersian(l.title).includes("اصلاحیه"),
+  );
+  if (usable.length === 0) return null;
+
+  let best: { figures: BalanceSheetFigures; letter: CodalLetter } | null = null;
+  let bestKey = -Infinity;
+
+  for (const letter of usable.slice(0, maxCandidates)) {
+    let figures: BalanceSheetFigures | null = null;
+    try {
+      figures = extractBalanceSheet(
+        await fetchLetterSpreadsheet(letter.excelUrl!),
+      );
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.warn(`  [balance sheet] ${letter.symbol}: ${msg.slice(0, 80)}`);
+      continue;
+    }
+    if (!figures) continue;
+
+    // Does this letter belong to the issuer itself?
+    const capitalMatch =
+      expectedCapital != null &&
+      figures.capital != null &&
+      expectedCapital > 0 &&
+      Math.abs(figures.capital / expectedCapital - 1) < 0.02;
+
+    // Reject statements whose equity exceeds assets — impossible apart from
+    // negative-equity edge cases, and a strong sign of a mis-parsed column.
+    const sane =
+      figures.equity != null &&
+      figures.totalAssets != null &&
+      figures.equity > 0 &&
+      figures.equity <= figures.totalAssets;
+
+    const key =
+      (capitalMatch ? 1e18 : 0) +
+      (sane ? 1e17 : 0) +
+      (figures.balanced ? 1e16 : 0) +
+      (figures.totalAssets ?? 0);
+
+    if (key > bestKey) {
+      bestKey = key;
+      best = { figures, letter };
+    }
+
+    // A capital-matched balanced statement is the answer; stop early to
+    // avoid needless Codal requests.
+    if (capitalMatch && figures.balanced && sane) break;
+  }
+
+  return best;
+}
