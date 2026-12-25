@@ -1343,6 +1343,42 @@ export async function getFxRateForDate(
   };
 }
 
+// ─────────────────────────────────────────────────────────────────────────
+// Phase 4b: P/S snapshot refresh
+// ─────────────────────────────────────────────────────────────────────────
+/**
+ * Refresh `ps_ratios` from `v_latest_ps`.
+ *
+ * The formula lives in the view (single source of truth); this table is a
+ * copy that AdminJS can bind to, because @adminjs/sql only discovers
+ * `table_type='BASE TABLE'` and therefore cannot see views at all.
+ *
+ * Rows are deleted-then-inserted inside one transaction rather than
+ * truncated: DELETE is transactional, so a failure mid-refresh rolls back
+ * to the previous complete snapshot instead of leaving the table empty.
+ */
+export async function recomputePs(sql: PostgresDb): Promise<number> {
+  const rows = await sql.begin(async (tx) => {
+    await tx`DELETE FROM ps_ratios`;
+
+    return await tx`
+      INSERT INTO ps_ratios (
+        symbol, month_end, period_end_date, ytd_months_covered,
+        ytd_total_rial, ytd_total_usd, mcap_rial, mcap_date,
+        ytd_revenue_rial, ps, ps_annualized, computed_at
+      )
+      SELECT
+        symbol, month_end, period_end_date, ytd_months_covered,
+        ytd_total_rial, ytd_total_usd, mcap_rial, mcap_date,
+        ytd_revenue_rial, ps, ps_annualized, NOW()
+      FROM v_latest_ps
+      RETURNING symbol
+    `;
+  });
+
+  return rows.length;
+}
+
 // ═══════════════════════════════════════════════════════════════
 // Phase 1b: Market-cap history
 // ═══════════════════════════════════════════════════════════════
@@ -1636,6 +1672,7 @@ export async function runFullIngest(
   quarterly: number;
   balanceSheets: number;
   pe: number;
+  ps: number;
 }> {
   try {
     console.log("=== Phase 0: FX rate (Wallex + Nobitex) ===");
@@ -1668,6 +1705,10 @@ export async function runFullIngest(
     console.log("\n=== Phase 4: Forward P/E ===");
     const peCount = await recomputeForwardPe(sql);
 
+    console.log("\n=== Phase 4b: P/S snapshot ===");
+    const psCount = await recomputePs(sql);
+    console.log(`  ✓ ps_ratios refreshed: ${psCount} symbols`);
+
     console.log("\n=== Phase 5: Rankings ===");
     await refreshRankings(sql);
 
@@ -1680,6 +1721,7 @@ export async function runFullIngest(
       quarterly: quarterlyCount,
       balanceSheets: balanceSheetCount,
       pe: peCount,
+      ps: psCount,
     };
   } finally {
     await closeBrowser();

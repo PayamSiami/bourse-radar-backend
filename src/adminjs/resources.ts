@@ -879,5 +879,126 @@ export function buildAdminResources(db: DB) {
         },
       },
     },
+
+    // P/S (price-to-sales) — derived from monthly_sales YTD revenue.
+    //
+    // Binds `ps_ratios`, NOT the `v_latest_ps` view. @adminjs/sql discovers
+    // resources with `WHERE table_type='BASE TABLE'`
+    // (node_modules/@adminjs/sql/lib/dialects/postgres.parser.js), so a view
+    // is invisible to it and db.table('v_latest_ps') throws "Table does not
+    // exist" — which aborts AdminJS construction and takes down the whole
+    // panel. `ps_ratios` is a refreshable copy of the view; the formula
+    // remains defined once, in the view. Refresh via recomputePs().
+    {
+      resource: db.table("ps_ratios"),
+      options: {
+        navigation: {
+          name: "P/S (YTD)",
+          icon: "TrendingUp",
+        },
+        properties: {
+          symbol: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            reference: "stocks",
+          },
+
+          ps: {
+            isVisible: { list: true, show: true, filter: false, edit: false },
+            type: "number",
+            description:
+              "قیمت به فروش = ارزش بازار ÷ فروش سالانه‌شده تا این دوره (YTD)",
+          },
+
+          ps_annualized: {
+            // Scales YTD revenue to a full year so symbols part-way through
+            // their fiscal year can be compared. This is an extrapolation,
+            // not a reported figure.
+            isVisible: { list: true, show: true, filter: false, edit: false },
+            type: "number",
+            description:
+              "P/S سالانه‌شده — تعمیم فروش YTD به کل سال (تخمین، نه رقم گزارش‌شده)",
+          },
+
+          ytd_months_covered: {
+            // The caveat that keeps the ratio honest: P/S computed on 3
+            // months is not comparable to one computed on 12.
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            type: "number",
+            description:
+              "تعداد ماه پوشش‌داده‌شده توسط فروش YTD — مقایسه فقط با دوره مشابه معتبر است",
+          },
+
+          ytd_total_rial: {
+            isVisible: { list: false, show: true, filter: false, edit: false },
+            type: "number",
+            description: "فروش تجمعی از ابتدای سال مالی — میلیون ریال",
+          },
+
+          ytd_revenue_rial: {
+            isVisible: { list: false, show: true, filter: false, edit: false },
+            type: "number",
+            description: "فروش YTD به ریال (مبنای P/S)",
+          },
+
+          ytd_total_usd: {
+            isVisible: { list: false, show: true, filter: false, edit: false },
+            type: "number",
+            description: "فروش تجمعی YTD — دلار",
+          },
+
+          mcap_rial: {
+            isVisible: { list: false, show: true, filter: false, edit: false },
+            type: "number",
+            description: "ارزش بازار — ریال",
+          },
+
+          mcap_date: {
+            isVisible: { list: false, show: true, filter: true, edit: false },
+            description: "تاریخ ارزش بازار",
+          },
+
+          month_end: {
+            isVisible: { list: false, show: true, filter: true, edit: false },
+            description: "پایان ماه گزارش فروش",
+          },
+
+          period_end_date: {
+            isVisible: { list: false, show: true, filter: false, edit: false },
+          },
+        },
+
+        listProperties: [
+          "symbol",
+          "ps",
+          "ps_annualized",
+          "ytd_months_covered",
+          "mcap_date",
+        ],
+
+        showProperties: [
+          "symbol",
+          "ps",
+          "ps_annualized",
+          "ytd_months_covered",
+          "ytd_total_rial",
+          "ytd_revenue_rial",
+          "ytd_total_usd",
+          "mcap_rial",
+          "mcap_date",
+          "month_end",
+          "period_end_date",
+        ],
+
+        // A view has no editable columns.
+        editProperties: [],
+
+        actions: {
+          new: { isAccessible: false },
+          edit: { isAccessible: false },
+          delete: { isAccessible: false },
+          bulkDelete: { isAccessible: false },
+        },
+      },
+    },
   ];
 }
