@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { registerStocksRoutes } from "#routes/stocks";
 import { registerRankingsRoutes } from "#routes/rankings";
+import { registerRatiosRoutes } from "#routes/ratios";
 import { registerSuggestionsRoutes } from "#routes/suggestions.routes";
 import { registerHealthRoute } from "#routes/health";
 import { registerSalesTrendsRoutes } from "#routes/sales-trends";
@@ -65,6 +66,7 @@ export async function registerRoutes(server: FastifyInstance) {
     { name: "Sales trends",  register: (s) => registerSalesTrendsRoutes(s, "/api/sales-trends"), optional: true },
     { name: "Rankings",      register: (s) => registerRankingsRoutes(s, { prefix: "/api/rankings" }), optional: true },
     { name: "Suggestions",   register: (s) => registerSuggestionsRoutes(s, "/api/suggestions"), optional: true },
+    { name: "Ratios",        register: (s) => registerRatiosRoutes(s, "/api/ratios"), optional: true },
 
     // ── Auth / user-facing ──
     { name: "Auth",          register: (s) => registerAuthRoutes(s, "/api/auth") },

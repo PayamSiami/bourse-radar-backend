@@ -1264,52 +1264,6 @@ export async function refreshRankings(sql: PostgresDb): Promise<void> {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// Phase 5b: Refresh the P/A snapshot used by the admin panel
-// ═══════════════════════════════════════════════════════════════
-
-/**
- * Rebuild `pa_ratios` from `v_latest_pa`.
- *
- * The view is the source of truth, but @adminjs/sql only discovers BASE
- * TABLEs, so the panel cannot bind it. This keeps the copy in step.
- *
- * DELETE and INSERT run inside one transaction: if the insert fails, the
- * transaction rolls back and the previous snapshot survives. Without that,
- * a failed refresh would leave the panel showing an empty table, which
- * looks identical to "every company lost its balance sheet".
- */
-export async function recomputePa(sql: PostgresDb): Promise<number> {
-  try {
-    return await sql.begin(async (tx) => {
-      await tx`DELETE FROM pa_ratios`;
-
-      const rows = await tx`
-        INSERT INTO pa_ratios (
-          symbol, name, sector, assets_period_end, total_assets_million_rial,
-          equity_million_rial, mcap_rial, mcap_date, total_assets_rial, pa,
-          equity_to_assets, asset_class, computed_at
-        )
-        SELECT
-          symbol, name, sector, assets_period_end, total_assets_million_rial,
-          equity_million_rial, mcap_rial, mcap_date, total_assets_rial, pa,
-          equity_to_assets, asset_class, NOW()
-        FROM v_latest_pa
-        RETURNING symbol
-      `;
-      return rows.length;
-    });
-  } catch (e: unknown) {
-    console.error(
-      `  ✗ P/A refresh failed: ${(e as Error).message.slice(0, 120)}`,
-    );
-    // Fail open: a stale snapshot beats aborting the whole ingest. The
-    // panel keeps showing the previous values, and computed_at makes the
-    // staleness visible.
-    return 0;
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════
 // Phase 0: FX rates
 // ═══════════════════════════════════════════════════════════════
 
@@ -1387,6 +1341,76 @@ export async function getFxRateForDate(
     readings: r.readings as Partial<Record<FxSource, number>>,
     fetchedAt: r.fetched_at.toISOString(),
   };
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Phase 4b: P/S snapshot refresh
+// ─────────────────────────────────────────────────────────────────────────
+/**
+ * Refresh `ps_ratios` from `v_latest_ps`.
+ *
+ * The formula lives in the view (single source of truth); this table is a
+ * copy that AdminJS can bind to, because @adminjs/sql only discovers
+ * `table_type='BASE TABLE'` and therefore cannot see views at all.
+ *
+ * Rows are deleted-then-inserted inside one transaction rather than
+ * truncated: DELETE is transactional, so a failure mid-refresh rolls back
+ * to the previous complete snapshot instead of leaving the table empty.
+ */
+export async function recomputePs(sql: PostgresDb): Promise<number> {
+  const rows = await sql.begin(async (tx) => {
+    await tx`DELETE FROM ps_ratios`;
+
+    return await tx`
+      INSERT INTO ps_ratios (
+        symbol, month_end, period_end_date, ytd_months_covered,
+        ytd_total_rial, ytd_total_usd, mcap_rial, mcap_date,
+        ytd_revenue_rial, ps, ps_annualized, computed_at
+      )
+      SELECT
+        symbol, month_end, period_end_date, ytd_months_covered,
+        ytd_total_rial, ytd_total_usd, mcap_rial, mcap_date,
+        ytd_revenue_rial, ps, ps_annualized, NOW()
+      FROM v_latest_ps
+      RETURNING symbol
+    `;
+  });
+
+  return rows.length;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Phase 4c: P/A snapshot refresh
+// ─────────────────────────────────────────────────────────────────────────
+/**
+ * Refresh `pa_ratios` from `v_latest_pa`.
+ *
+ * Same contract as recomputePs: the view owns the formula, this table is a
+ * copy AdminJS can bind, and DELETE+INSERT share one transaction so a
+ * failed refresh rolls back to the previous snapshot rather than leaving
+ * the panel showing an empty table — which would look identical to every
+ * company losing its balance sheet.
+ */
+export async function recomputePa(sql: PostgresDb): Promise<number> {
+  const rows = await sql.begin(async (tx) => {
+    await tx`DELETE FROM pa_ratios`;
+
+    return await tx`
+      INSERT INTO pa_ratios (
+        symbol, name, sector, assets_period_end, total_assets_million_rial,
+        equity_million_rial, mcap_rial, mcap_date, total_assets_rial, pa,
+        equity_to_assets, asset_class, computed_at
+      )
+      SELECT
+        symbol, name, sector, assets_period_end, total_assets_million_rial,
+        equity_million_rial, mcap_rial, mcap_date, total_assets_rial, pa,
+        equity_to_assets, asset_class, NOW()
+      FROM v_latest_pa
+      RETURNING symbol
+    `;
+  });
+
+  return rows.length;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1682,6 +1706,7 @@ export async function runFullIngest(
   quarterly: number;
   balanceSheets: number;
   pe: number;
+  ps: number;
   pa: number;
 }> {
   try {
@@ -1715,10 +1740,15 @@ export async function runFullIngest(
     console.log("\n=== Phase 4: Forward P/E ===");
     const peCount = await recomputeForwardPe(sql);
 
-    console.log("\n=== Phase 5a: P/A snapshot ===");
+    console.log("\n=== Phase 4b: P/S snapshot ===");
+    const psCount = await recomputePs(sql);
+    console.log(`  ✓ ps_ratios refreshed: ${psCount} symbols`);
+
     // Runs after Phase 3b (balance sheets) and Phase 1b (market cap), the
-    // two inputs the view reads.
+    // two inputs v_latest_pa reads.
+    console.log("\n=== Phase 4c: P/A snapshot ===");
     const paCount = await recomputePa(sql);
+    console.log(`  ✓ pa_ratios refreshed: ${paCount} symbols`);
 
     console.log("\n=== Phase 5: Rankings ===");
     await refreshRankings(sql);
@@ -1732,6 +1762,7 @@ export async function runFullIngest(
       quarterly: quarterlyCount,
       balanceSheets: balanceSheetCount,
       pe: peCount,
+      ps: psCount,
       pa: paCount,
     };
   } finally {
