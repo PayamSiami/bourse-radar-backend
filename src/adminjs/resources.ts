@@ -879,5 +879,143 @@ export function buildAdminResources(db: DB) {
         },
       },
     },
+
+    // P/A (YTD) — price-to-assets, derived and read-only
+    {
+      // Bound to the pa_ratios TABLE, not v_latest_pa. @adminjs/sql only
+      // discovers BASE TABLEs (its postgres parser filters
+      // information_schema on table_type), and binding a view throws
+      // `Table does not exist`, which aborts the whole AdminJS build and
+      // takes /admin down — not just this resource. recomputePa() keeps
+      // the table in step with the view on every ingest.
+      resource: db.table("pa_ratios"),
+      options: {
+        navigation: {
+          name: "P/A (دارایی)",
+          icon: "BarChart2",
+        },
+        properties: {
+          symbol: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            reference: "stocks",
+          },
+
+          name: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            description: "نام شرکت",
+          },
+
+          sector: {
+            isVisible: { list: false, show: true, filter: true, edit: false },
+            description: "صنعت",
+          },
+
+          pa: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            type: "number",
+            description:
+              "P/A = ارزش بازار ÷ جمع دارایی‌ها. پیش از مقایسه، بر اساس asset_class تفکیک کنید.",
+          },
+
+          asset_class: {
+            // Banks and insurers hold assets an order of magnitude larger
+            // than their equity, so their P/A sits near 0.03-0.30 while
+            // manufacturers run 0.39-45. Comparing across this boundary
+            // produces nonsense, hence a first-class column.
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            description:
+              "دسته دارایی: بانک/بیمه/هلدینگ/غیرمالی. بانک‌ها به‌طور ساختاری P/A بسیار کمتری دارند.",
+          },
+
+          total_assets_million_rial: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            type: "number",
+            description: "جمع دارایی‌ها — میلیون ریال (مخرج کسر)",
+          },
+
+          equity_million_rial: {
+            isVisible: { list: false, show: true, filter: true, edit: false },
+            type: "number",
+            description: "جمع حقوق مالکانه — میلیون ریال",
+          },
+
+          equity_to_assets: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            type: "number",
+            description:
+              "نسبت حقوق مالکانه به دارایی — مقدار کم، توضیح‌دهنده P/A پایین است",
+          },
+
+          mcap_rial: {
+            isVisible: { list: false, show: true, filter: true, edit: false },
+            type: "number",
+            description: "ارزش بازار — ریال (صورت کسر)",
+          },
+
+          mcap_date: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            description: "تاریخ ارزش بازار",
+          },
+
+          assets_period_end: {
+            // Jalali date exactly as Codal publishes it. Stored as TEXT,
+            // so it does not sort as a real date.
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            description: "پایان دوره صورت مالی — تاریخ شمسی (متن)",
+          },
+
+          total_assets_rial: {
+            isVisible: { list: false, show: true, filter: false, edit: false },
+            type: "number",
+            description: "جمع دارایی‌ها — ریال",
+          },
+
+          computed_at: {
+            isVisible: { list: false, show: true, filter: true, edit: false },
+            description: "زمان آخرین بازمحاسبه (اگر قدیمی باشد، داده کهنه است)",
+          },
+        },
+
+        listProperties: [
+          "symbol",
+          "name",
+          "pa",
+          "asset_class",
+          "total_assets_million_rial",
+          "equity_to_assets",
+          "assets_period_end",
+        ],
+
+        showProperties: [
+          "symbol",
+          "name",
+          "sector",
+          "pa",
+          "asset_class",
+          "total_assets_million_rial",
+          "equity_million_rial",
+          "equity_to_assets",
+          "mcap_rial",
+          "mcap_date",
+          "total_assets_rial",
+          "assets_period_end",
+          "computed_at",
+        ],
+
+        // Every ratio here is derived from v_latest_pa; editing a copy
+        // would create a value the view can never reproduce.
+        editProperties: [],
+
+        // One row per symbol, but @adminjs/sql infers idProperty from the
+        // primary key, which is `symbol` alone — so Show works and
+        // edit/delete are disabled outright.
+        actions: {
+          new: { isAccessible: false },
+          edit: { isAccessible: false },
+          delete: { isAccessible: false },
+          bulkDelete: { isAccessible: false },
+        },
+      },
+    },
   ];
 }

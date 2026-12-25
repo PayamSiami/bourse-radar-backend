@@ -1264,6 +1264,52 @@ export async function refreshRankings(sql: PostgresDb): Promise<void> {
 }
 
 // ═══════════════════════════════════════════════════════════════
+// Phase 5b: Refresh the P/A snapshot used by the admin panel
+// ═══════════════════════════════════════════════════════════════
+
+/**
+ * Rebuild `pa_ratios` from `v_latest_pa`.
+ *
+ * The view is the source of truth, but @adminjs/sql only discovers BASE
+ * TABLEs, so the panel cannot bind it. This keeps the copy in step.
+ *
+ * DELETE and INSERT run inside one transaction: if the insert fails, the
+ * transaction rolls back and the previous snapshot survives. Without that,
+ * a failed refresh would leave the panel showing an empty table, which
+ * looks identical to "every company lost its balance sheet".
+ */
+export async function recomputePa(sql: PostgresDb): Promise<number> {
+  try {
+    return await sql.begin(async (tx) => {
+      await tx`DELETE FROM pa_ratios`;
+
+      const rows = await tx`
+        INSERT INTO pa_ratios (
+          symbol, name, sector, assets_period_end, total_assets_million_rial,
+          equity_million_rial, mcap_rial, mcap_date, total_assets_rial, pa,
+          equity_to_assets, asset_class, computed_at
+        )
+        SELECT
+          symbol, name, sector, assets_period_end, total_assets_million_rial,
+          equity_million_rial, mcap_rial, mcap_date, total_assets_rial, pa,
+          equity_to_assets, asset_class, NOW()
+        FROM v_latest_pa
+        RETURNING symbol
+      `;
+      return rows.length;
+    });
+  } catch (e: unknown) {
+    console.error(
+      `  ✗ P/A refresh failed: ${(e as Error).message.slice(0, 120)}`,
+    );
+    // Fail open: a stale snapshot beats aborting the whole ingest. The
+    // panel keeps showing the previous values, and computed_at makes the
+    // staleness visible.
+    return 0;
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════
 // Phase 0: FX rates
 // ═══════════════════════════════════════════════════════════════
 
@@ -1636,6 +1682,7 @@ export async function runFullIngest(
   quarterly: number;
   balanceSheets: number;
   pe: number;
+  pa: number;
 }> {
   try {
     console.log("=== Phase 0: FX rate (Wallex + Nobitex) ===");
@@ -1668,6 +1715,11 @@ export async function runFullIngest(
     console.log("\n=== Phase 4: Forward P/E ===");
     const peCount = await recomputeForwardPe(sql);
 
+    console.log("\n=== Phase 5a: P/A snapshot ===");
+    // Runs after Phase 3b (balance sheets) and Phase 1b (market cap), the
+    // two inputs the view reads.
+    const paCount = await recomputePa(sql);
+
     console.log("\n=== Phase 5: Rankings ===");
     await refreshRankings(sql);
 
@@ -1680,6 +1732,7 @@ export async function runFullIngest(
       quarterly: quarterlyCount,
       balanceSheets: balanceSheetCount,
       pe: peCount,
+      pa: paCount,
     };
   } finally {
     await closeBrowser();
