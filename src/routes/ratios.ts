@@ -3,11 +3,20 @@ import { z } from "zod";
 import { getOrSet } from "#utils/cache";
 
 /**
- * Valuation ratios API — P/S joined with P/B.
+ * Valuation ratios API — P/S, P/B and P/A.
  *
  * P/S comes from the `ps_ratios` snapshot (refreshed by recomputePs() as
- * Phase 4b of the ingest pipeline). P/B comes from the `v_latest_pb` view.
- * Both are LEFT JOINed: a symbol with only one of the two is still useful.
+ * Phase 4b of the ingest pipeline). P/B comes from `v_latest_pb` and P/A
+ * from `v_latest_pa`. All three are LEFT JOINed from the P/S spine: a
+ * symbol carrying only some of the ratios is still worth returning, and
+ * `has_pb` / `has_pa` make the gaps explicit rather than looking like
+ * missing data.
+ *
+ * CAUTION on P/A — `asset_class` is returned alongside it because banks
+ * and insurers hold assets an order of magnitude larger than their equity,
+ * so their P/A sits near 0.03-0.30 while non-financials run 0.39-45.
+ * Percentiles computed across the blended set are meaningless; segment by
+ * `asset_class` first.
  *
  * IMPORTANT — `ytd_months_covered` is returned deliberately. P/S here is
  * computed on YEAR-TO-DATE revenue, not trailing twelve months, because
@@ -24,10 +33,15 @@ const SORT_COLUMNS = {
   ps: "p.ps",
   ps_annualized: "p.ps_annualized",
   pb: "b.pb",
-  mcap: "p.mcap_rial",
+  pa: "a.pa",
+  // Market cap may come from any of the three sources, so the widest
+  // available value is used rather than tying it to whichever ratio
+  // happens to own the row.
+  mcap: "COALESCE(p.mcap_rial, a.mcap_rial, b.mcap_rial)",
   months: "p.ytd_months_covered",
-  symbol: "p.symbol",
+  symbol: "sp.symbol",
   confidence: "confidence_rank",
+  asset_class: "a.asset_class",
 } as const;
 
 /**
@@ -42,6 +56,7 @@ const SORT_COLUMNS = {
  */
 const CONFIDENCE_SQL = `
   CASE
+    WHEN p.ytd_months_covered IS NULL THEN NULL
     WHEN p.ytd_months_covered >= 9 THEN 'high'
     WHEN p.ytd_months_covered >= 6 THEN 'medium'
     ELSE 'low'
@@ -51,6 +66,7 @@ const CONFIDENCE_SQL = `
 /** Numeric rank so confidence sorts meaningfully rather than alphabetically. */
 const CONFIDENCE_RANK_SQL = `
   CASE
+    WHEN p.ytd_months_covered IS NULL THEN NULL
     WHEN p.ytd_months_covered >= 9 THEN 3
     WHEN p.ytd_months_covered >= 6 THEN 2
     ELSE 1
@@ -59,13 +75,37 @@ const CONFIDENCE_RANK_SQL = `
 
 const CONFIDENCE_LEVELS = ["high", "medium", "low"] as const;
 
+/**
+ * Mirrors the CASE in v_latest_pa. Banks and insurers must be segmented
+ * before their P/A is compared with anything else — their assets are far
+ * larger relative to equity, so the ratio is structurally an order of
+ * magnitude lower and a blended percentile is meaningless.
+ */
+const ASSET_CLASSES = [
+  "bank",
+  "insurance",
+  "holding",
+  "non_financial",
+  "unknown",
+] as const;
+
 const QuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(500).default(50),
   offset: z.coerce.number().int().min(0).default(0),
   symbol: z.string().min(1).optional(),
   sector: z.string().min(1).optional(),
   sort: z
-    .enum(["ps", "ps_annualized", "pb", "mcap", "months", "symbol", "confidence"])
+    .enum([
+      "ps",
+      "ps_annualized",
+      "pb",
+      "pa",
+      "mcap",
+      "months",
+      "symbol",
+      "confidence",
+      "asset_class",
+    ])
     .default("ps"),
   /** Restrict to a P/S reliability grade (derived from ytd_months_covered). */
   confidence: z.enum(CONFIDENCE_LEVELS).optional(),
@@ -73,10 +113,23 @@ const QuerySchema = z.object({
   max_ps: z.coerce.number().positive().optional(),
   min_ps: z.coerce.number().positive().optional(),
   max_pb: z.coerce.number().positive().optional(),
+  max_pa: z.coerce.number().positive().optional(),
+  min_pa: z.coerce.number().positive().optional(),
+  /** Restrict to one asset class — essential before comparing P/A values. */
+  asset_class: z.enum(ASSET_CLASSES).optional(),
   /** Only include symbols whose YTD covers at least this many months. */
   min_months: z.coerce.number().int().min(1).max(12).optional(),
   /** Exclude rows lacking a P/B so both ratios are present. */
   require_pb: z
+    .union([z.boolean(), z.enum(["true", "false"])])
+    .transform((v) => v === true || v === "true")
+    .optional(),
+  /** Same, for P/A and P/S. */
+  require_pa: z
+    .union([z.boolean(), z.enum(["true", "false"])])
+    .transform((v) => v === true || v === "true")
+    .optional(),
+  require_ps: z
     .union([z.boolean(), z.enum(["true", "false"])])
     .transform((v) => v === true || v === "true")
     .optional(),
@@ -92,9 +145,12 @@ function buildFilter(q: QueryInput) {
   const where: string[] = ["TRUE"];
   const params: unknown[] = [];
 
+  // Filters key off the spine alias `sp`, NOT `p` — `p` is NULL for rows
+  // that carry only P/A or P/B, and filtering on it would quietly drop
+  // them.
   if (q.symbol) {
     params.push(q.symbol);
-    where.push(`p.symbol = $${params.length}`);
+    where.push(`sp.symbol = $${params.length}`);
   }
   if (q.sector) {
     params.push(q.sector);
@@ -125,13 +181,47 @@ function buildFilter(q: QueryInput) {
     // grade and filter as another.
     where.push(`(${CONFIDENCE_SQL}) = $${params.length}`);
   }
+  if (q.max_pa !== undefined) {
+    params.push(q.max_pa);
+    where.push(`a.pa <= $${params.length}`);
+  }
+  if (q.min_pa !== undefined) {
+    params.push(q.min_pa);
+    where.push(`a.pa >= $${params.length}`);
+  }
+  if (q.asset_class) {
+    params.push(q.asset_class);
+    where.push(`a.asset_class = $${params.length}`);
+  }
+  if (q.require_pa) {
+    where.push("a.pa IS NOT NULL");
+  }
+  if (q.require_ps) {
+    where.push("p.ps IS NOT NULL");
+  }
 
   return { where: where.join(" AND "), params };
 }
 
+/**
+ * Row spine: every symbol carrying at least one of the three ratios.
+ *
+ * Driving from `stocks` instead would add ~16 all-null rows for symbols
+ * with no balance sheet and no sales, which carry nothing to display.
+ * Driving from `ps_ratios` alone would hide the 18 symbols that have P/A
+ * but no P/S. The union is the only spine that neither invents rows nor
+ * withholds real ones.
+ */
 const RATIO_SELECT = `
+  WITH spine AS (
+    SELECT symbol FROM ps_ratios
+    UNION
+    SELECT symbol FROM v_latest_pb
+    UNION
+    SELECT symbol FROM v_latest_pa
+  )
   SELECT
-    p.symbol,
+    sp.symbol,
     s.name,
     s.sector,
     p.ps,
@@ -142,17 +232,23 @@ const RATIO_SELECT = `
     p.mcap_date,
     b.pb,
     b.equity_period_end,
-    -- Whether a P/B exists at all. Kept as its own flag rather than being
-    -- folded into confidence: that grade measures ONE thing (how much of
-    -- the fiscal year the P/S revenue covers), and blending a second
-    -- concern into it would make the grade impossible to interpret.
-    (b.pb IS NOT NULL) AS has_pb,
+    a.pa,
+    a.assets_period_end,
+    a.asset_class,
+    a.equity_to_assets,
+    -- Presence flags. Each ratio's coverage differs (P/S 60, P/B 53,
+    -- P/A 78), so a NULL must be distinguishable from "computed as zero".
+    (p.ps  IS NOT NULL) AS has_ps,
+    (b.pb  IS NOT NULL) AS has_pb,
+    (a.pa  IS NOT NULL) AS has_pa,
     ${CONFIDENCE_SQL} AS confidence,
     ${CONFIDENCE_RANK_SQL} AS confidence_rank,
     p.computed_at
-  FROM ps_ratios p
-  LEFT JOIN stocks s       ON s.symbol = p.symbol
-  LEFT JOIN v_latest_pb b  ON b.symbol = p.symbol
+  FROM spine sp
+  LEFT JOIN ps_ratios p    ON p.symbol = sp.symbol
+  LEFT JOIN v_latest_pb b  ON b.symbol = sp.symbol
+  LEFT JOIN v_latest_pa a  ON a.symbol = sp.symbol
+  LEFT JOIN stocks s       ON s.symbol = sp.symbol
 `;
 
 export async function registerRatiosRoutes(
@@ -168,7 +264,7 @@ export async function registerRatiosRoutes(
       schema: {
         tags: ["ratios"],
         description:
-          "Valuation ratios (P/S from YTD revenue, joined with P/B)",
+          "Valuation ratios: P/S (YTD revenue), P/B and P/A, with per-ratio presence flags",
         querystring: {
           type: "object",
           properties: {
@@ -182,10 +278,12 @@ export async function registerRatiosRoutes(
                 "ps",
                 "ps_annualized",
                 "pb",
+                "pa",
                 "mcap",
                 "months",
                 "symbol",
                 "confidence",
+                "asset_class",
               ],
               default: "ps",
             },
@@ -196,11 +294,21 @@ export async function registerRatiosRoutes(
               description:
                 "P/S reliability grade from ytd_months_covered: high >= 9 months, medium 6-8, low < 6",
             },
+            asset_class: {
+              type: "string",
+              enum: ["bank", "insurance", "holding", "non_financial", "unknown"],
+              description:
+                "Segment P/A before comparing it: banks and insurers are structurally an order of magnitude lower.",
+            },
             max_ps: { type: "number", exclusiveMinimum: 0 },
             min_ps: { type: "number", exclusiveMinimum: 0 },
             max_pb: { type: "number", exclusiveMinimum: 0 },
+            max_pa: { type: "number", exclusiveMinimum: 0 },
+            min_pa: { type: "number", exclusiveMinimum: 0 },
             min_months: { type: "integer", minimum: 1, maximum: 12 },
             require_pb: { type: "boolean" },
+            require_pa: { type: "boolean" },
+            require_ps: { type: "boolean" },
             refresh: { type: "boolean" },
           },
         },
@@ -239,13 +347,14 @@ export async function registerRatiosRoutes(
     },
   );
 
-  // GET {prefix}/:symbol — single symbol, both ratios
+  // GET {prefix}/:symbol — single symbol, all available ratios
   server.get(
     `${base}/:symbol`,
     {
       schema: {
         tags: ["ratios"],
-        description: "Valuation ratios for one symbol",
+        description:
+          "Valuation ratios for one symbol (P/S, P/B and P/A where available)",
         params: {
           type: "object",
           required: ["symbol"],
@@ -255,8 +364,11 @@ export async function registerRatiosRoutes(
     },
     async (req, reply) => {
       const { symbol } = req.params as { symbol: string };
+      // Filter on the spine (`sp`), not `p`: a symbol with P/A but no P/S
+      // has a NULL `p` row, and matching on it would 404 for a symbol the
+      // list endpoint returns.
       const rows = await server.db.unsafe(
-        `${RATIO_SELECT} WHERE p.symbol = $1 LIMIT 1`,
+        `${RATIO_SELECT} WHERE sp.symbol = $1 LIMIT 1`,
         [symbol],
       );
       if (rows.length === 0) {
@@ -281,7 +393,7 @@ async function runQuery(
   const sqlText = `
     ${RATIO_SELECT}
     WHERE ${where}
-    ORDER BY ${sortCol} ${dir} NULLS LAST, p.symbol ASC
+    ORDER BY ${sortCol} ${dir} NULLS LAST, sp.symbol ASC
     LIMIT $${params.length + 1} OFFSET $${params.length + 2}
   `;
 
@@ -305,13 +417,18 @@ async function runQuery(
         max_ps: q.max_ps ?? null,
         min_ps: q.min_ps ?? null,
         max_pb: q.max_pb ?? null,
+        max_pa: q.max_pa ?? null,
+        min_pa: q.min_pa ?? null,
+        asset_class: q.asset_class ?? null,
         min_months: q.min_months ?? null,
         confidence: q.confidence ?? null,
         require_pb: q.require_pb ?? false,
+        require_pa: q.require_pa ?? false,
+        require_ps: q.require_ps ?? false,
       },
       // Surfaced so clients cannot silently compare a 5-month P/S against a
-      // 12-month one.
-      note: "P/S uses year-to-date revenue; check ytd_months_covered before ranking.",
+      // 12-month one, or a bank's P/A against a manufacturer's.
+      note: "P/S uses year-to-date revenue (check ytd_months_covered); segment by asset_class before comparing P/A.",
       generatedAt: new Date().toISOString(),
     },
   };
