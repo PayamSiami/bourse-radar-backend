@@ -1133,5 +1133,152 @@ export function buildAdminResources(db: DB) {
         },
       },
     },
+
+    // P/E (TTM) — price-to-earnings on trailing-twelve-month net profit.
+    //
+    // Binds `pe_ttm_ratios`, not the `v_latest_pe_ttm` view, for the same
+    // reason as P/S and P/A above: @adminjs/sql only discovers BASE TABLEs.
+    // Refresh via recomputePeTtm().
+    {
+      resource: db.table("pe_ttm_ratios"),
+      options: {
+        navigation: {
+          name: "P/E (TTM)",
+          icon: "DollarSign",
+        },
+        properties: {
+          symbol: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            reference: "stocks",
+          },
+
+          name: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            description: "نام شرکت",
+          },
+
+          sector: {
+            isVisible: { list: false, show: true, filter: true, edit: false },
+            description: "صنعت",
+          },
+
+          pe_ttm: {
+            // The headline number. NULL for loss-makers rather than negative:
+            // a negative P/E reverses ordering, so the cheapest-looking
+            // company in any sort would be one that is losing money.
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            type: "number",
+            description:
+              "P/E دوازده ماهه = ارزش بازار ÷ سود خالص دوازده ماه. برای شرکت‌های زیان‌ده خالی است (نه منفی).",
+          },
+
+          is_profitable: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            description:
+              "سودده بودن — اگر «خیر» باشد، P/E معنا ندارد و خالی گزارش می‌شود",
+          },
+
+          eps_ttm_rials: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            type: "number",
+            description: "EPS دوازده ماهه — ریال به ازای هر سهم",
+          },
+
+          ttm_net_profit_million_rial: {
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            type: "number",
+            description: "سود خالص دوازده ماه — میلیون ریال (مخرج کسر)",
+          },
+
+          ttm_revenue_million_rial: {
+            isVisible: { list: false, show: true, filter: true, edit: false },
+            type: "number",
+            description: "درآمد دوازده ماه — میلیون ریال (برای بانک‌ها ممکن است خالی باشد)",
+          },
+
+          earnings_period_end: {
+            // Jalali date exactly as Codal publishes it. Stored as TEXT, so
+            // it does not sort as a real date — deliberate, to preserve the
+            // printed value.
+            isVisible: { list: true, show: true, filter: true, edit: false },
+            description: "پایان دوره سود دوازده ماه — تاریخ شمسی (متن)",
+          },
+
+          duration_months: {
+            isVisible: { list: false, show: true, filter: true, edit: false },
+            type: "number",
+            description:
+              "ماه‌های دوره YTD که محاسبه بر آن لنگر انداخته (۱۲ = سال کامل)",
+          },
+
+          mcap_rial: {
+            isVisible: { list: false, show: true, filter: true, edit: false },
+            type: "number",
+            description: "ارزش بازار — ریال (صورت کسر)",
+          },
+
+          mcap_date: {
+            isVisible: { list: false, show: true, filter: true, edit: false },
+            description: "تاریخ ارزش بازار",
+          },
+
+          shares_outstanding: {
+            isVisible: { list: false, show: true, filter: true, edit: false },
+            type: "number",
+            description: "تعداد سهام (مبنای محاسبه EPS)",
+          },
+
+          ttm_net_profit_rial: {
+            isVisible: { list: false, show: true, filter: false, edit: false },
+            type: "number",
+            description: "سود خالص دوازده ماه — ریال",
+          },
+
+          computed_at: {
+            isVisible: { list: false, show: true, filter: true, edit: false },
+            description: "زمان آخرین بازمحاسبه (اگر قدیمی باشد، داده کهنه است)",
+          },
+        },
+
+        listProperties: [
+          "symbol",
+          "name",
+          "pe_ttm",
+          "is_profitable",
+          "eps_ttm_rials",
+          "ttm_net_profit_million_rial",
+          "earnings_period_end",
+        ],
+
+        showProperties: [
+          "symbol",
+          "name",
+          "sector",
+          "pe_ttm",
+          "is_profitable",
+          "eps_ttm_rials",
+          "ttm_net_profit_million_rial",
+          "ttm_revenue_million_rial",
+          "ttm_net_profit_rial",
+          "mcap_rial",
+          "mcap_date",
+          "shares_outstanding",
+          "earnings_period_end",
+          "duration_months",
+          "computed_at",
+        ],
+
+        // Derived from v_latest_pe_ttm; an edited copy could never be
+        // reproduced by the view.
+        editProperties: [],
+
+        actions: {
+          new: { isAccessible: false },
+          edit: { isAccessible: false },
+          delete: { isAccessible: false },
+          bulkDelete: { isAccessible: false },
+        },
+      },
+    },
   ];
 }

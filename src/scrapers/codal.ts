@@ -2065,3 +2065,265 @@ export async function findIssuerBalanceSheet(
 
   return best;
 }
+
+// ═══════════════════════════════════════════════════════════════
+// TTM earnings — from the letter's spreadsheet payload
+// ═══════════════════════════════════════════════════════════════
+// Codal's interim income statement prints several CUMULATIVE year-to-date
+// columns side by side: this year's YTD, last year's same YTD, and the last
+// full year. That is precisely the arithmetic TTM needs —
+//
+//     TTM = prior_full_year + current_YTD − prior_year_same_YTD
+//
+// so one letter is enough and there is no need to accumulate four separate
+// quarterly filings. Units are Codal's native MILLIONS of Rial.
+//
+// The paragraph above is the reason this file needs no browser for P/E: the
+// figures live in the letter's spreadsheet tables, not only in the
+// JavaScript-rendered statement page.
+
+export interface CumulativePeriod {
+  /** Jalali period end exactly as printed, e.g. "1405/06/31". */
+  periodEnd: string;
+  /** Months covered from the start of the fiscal year (3, 6, 9 or 12). */
+  durationMonths: number;
+  /** Operating revenue, MILLIONS of Rial (cumulative). */
+  revenue: number | null;
+  /** Net profit, MILLIONS of Rial (cumulative). */
+  netProfit: number | null;
+  /** Basic EPS, Rial per share (cumulative). */
+  eps: number | null;
+  /** Registered capital, MILLIONS of Rial — identifies the issuer. */
+  capital: number | null;
+}
+
+export interface TtmFigures {
+  /** End of the YTD period the TTM figure was anchored on. */
+  periodEnd: string;
+  /** Months the current YTD column covers (12 means no arithmetic was needed). */
+  durationMonths: number;
+  /** Trailing-twelve-month revenue, MILLIONS of Rial. */
+  revenueMillionRial: number | null;
+  /** Trailing-twelve-month net profit, MILLIONS of Rial. */
+  netProfitMillionRial: number | null;
+  /** Registered capital, MILLIONS of Rial. */
+  capital: number | null;
+  /** How the figure was derived, for auditability. */
+  method: string;
+}
+
+/**
+ * Jalali month → cumulative months elapsed since the fiscal year began.
+ *
+ * `fiscalYearEndMonth` matters: not every issuer closes in Esfand. Banks such
+ * as وبملت close in month 10, so a period ending in month 10 is a FULL year
+ * for them while month 12 is one for فولاد. Deriving duration from the
+ * calendar quarter alone would label وبملت's 10-month figure as annual and
+ * inflate its EPS — a wrong P/E that looks entirely plausible.
+ *
+ * Duration is the offset from the fiscal year end, with 0 meaning a full
+ * twelve months.
+ */
+function cumulativeMonths(jm: number, fiscalYearEndMonth: number): number {
+  const offset = (((jm - fiscalYearEndMonth) % 12) + 12) % 12;
+  return offset === 0 ? 12 : offset;
+}
+
+/**
+ * Read the cumulative income-statement columns out of a spreadsheet payload.
+ *
+ * Returns every period found, newest period first, so the caller can apply
+ * the TTM formula. An empty array means the payload held no income statement.
+ */
+/**
+ * Infer the issuer's fiscal-year-end month from the printed columns.
+ *
+ * An interim letter prints (this year's YTD, last year's same YTD, last full
+ * year). The two prior-year columns share a fiscal year, and the full-year one
+ * always ends later in the year than the interim one — so the later month of
+ * that pair IS the fiscal year end. This avoids trusting a calendar
+ * assumption: فولاد closes in month 12, وبملت in month 10.
+ */
+export function inferFiscalYearEndMonth(
+  dates: Array<{ jy: number; jm: number }>,
+): number | null {
+  // Group months by fiscal year and look for a year holding two periods.
+  const byYear = new Map<number, number[]>();
+  for (const d of dates) {
+    const arr = byYear.get(d.jy) ?? [];
+    arr.push(d.jm);
+    byYear.set(d.jy, arr);
+  }
+
+  for (const [, months] of byYear) {
+    if (months.length < 2) continue;
+    const latest = Math.max(...months);
+    const earliest = Math.min(...months);
+    if (latest !== earliest) return latest;
+  }
+
+  // Single-column letters still date their own year end when it is month 12;
+  // otherwise the caller falls back to an explicit override.
+  return null;
+}
+
+export function extractCumulativeIncomeStatement(
+  html: string,
+  fiscalYearEndMonthOverride?: number,
+): CumulativePeriod[] {
+  const tables = html.split(/<table/i).slice(1);
+
+  let fallback: CumulativePeriod[] = [];
+
+  for (const raw of tables) {
+    const tableHtml = `<table${raw}`;
+    const rows = parseHtmlRows(tableHtml);
+    if (rows.length < 2) continue;
+
+    const flat = rows.map((r) => r.join(" ")).join(" ");
+    // normalizePersian collapses ZWNJ into a space, so "درآمدهای" may arrive
+    // with a space inside it; match on a permissive pattern either way.
+    if (!/درآمد\s*های\s*عملیاتی/.test(flat)) continue;
+
+    // The header row is the one carrying the most Jalali dates. The trailing
+    // "درصد تغییر" (percentage change) column also holds numbers, so period
+    // columns are identified by dating, never by position.
+    let headerIdx = -1;
+    let dateCols: Array<{ col: number; jy: number; jm: number; jd: number }> = [];
+
+    for (let i = 0; i < Math.min(4, rows.length); i++) {
+      const found: Array<{ col: number; jy: number; jm: number; jd: number }> =
+        [];
+      rows[i]!.forEach((cell, col) => {
+        if (col === 0) return;
+        const m = cell.match(/(\d{4})\/(\d{1,2})\/(\d{1,2})/);
+        if (!m) return;
+        found.push({
+          col,
+          jy: Number(m[1]),
+          jm: Number(m[2]),
+          jd: Number(m[3]),
+        });
+      });
+      if (found.length > dateCols.length) {
+        dateCols = found;
+        headerIdx = i;
+      }
+    }
+    if (dateCols.length === 0) continue;
+
+    const rowValues = (re: RegExp): Array<number | null> | null => {
+      for (let i = headerIdx + 1; i < rows.length; i++) {
+        const row = rows[i]!;
+        if (!re.test(normalizePersian(row[0] ?? ""))) continue;
+        return dateCols.map((d) => parseNumericCell(row[d.col] ?? ""));
+      }
+      return null;
+    };
+
+    // Anchored to the row start: "بهای تمام شده درآمدهای عملیاتی" and
+    // "سود(زیان) ناخالص"/"... عملیاتی" must not be mistaken for these.
+    const revenues = rowValues(/^درآمد\s*های\s*عملیاتی$/);
+    const netProfits = rowValues(/^سود\s*\(\s*زیان\s*\)\s*خالص$/);
+    if (!revenues && !netProfits) continue;
+
+    const epsRow = rowValues(/^سود\s*\(\s*زیان\s*\)\s*خالص\s*هر\s*سهم/);
+    const capitalRow = rowValues(/^سرمایه\s*-\s*میلیون ریال$|^سرمایه$/);
+
+    // Default to Esfand (month 12) when the columns do not reveal the year
+    // end. That is the conservative direction: a partial period can then be
+    // under-counted, never passed off as a full twelve months.
+    const fye =
+      fiscalYearEndMonthOverride ?? inferFiscalYearEndMonth(dateCols) ?? 12;
+
+    const periods: CumulativePeriod[] = dateCols.map((d, k) => ({
+      periodEnd: `${d.jy}/${String(d.jm).padStart(2, "0")}/${String(d.jd).padStart(2, "0")}`,
+      durationMonths: cumulativeMonths(d.jm, fye),
+      revenue: revenues?.[k] ?? null,
+      netProfit: netProfits?.[k] ?? null,
+      eps: epsRow?.[k] ?? null,
+      capital: capitalRow?.[k] ?? null,
+    }));
+
+    // A letter carries several tables; take the one that actually yielded a
+    // net-profit series rather than the first that merely mentioned revenue.
+    if (periods.some((p) => p.netProfit != null)) return periods;
+    if (periods.length > fallback.length) fallback = periods;
+  }
+
+  return fallback;
+}
+
+/**
+ * Convert cumulative YTD periods into trailing-twelve-month figures.
+ *
+ * Returns null when the letter does not carry the three columns the formula
+ * needs. A missing P/E is recoverable; one computed from a partial year is
+ * not, so nothing is extrapolated here.
+ */
+export function computeTtm(
+  periods: CumulativePeriod[],
+): TtmFigures | null {
+  const usable = periods.filter((p) => p.netProfit != null);
+  if (usable.length === 0) return null;
+
+  // Period strings are zero-padded Jalali, so they sort lexicographically.
+  const current = [...usable].sort((a, b) =>
+    a.periodEnd < b.periodEnd ? 1 : a.periodEnd > b.periodEnd ? -1 : 0,
+  )[0]!;
+
+  const year = Number(current.periodEnd.slice(0, 4));
+  const month = Number(current.periodEnd.slice(5, 7));
+
+  // A full-year column is already a trailing twelve months.
+  if (current.durationMonths === 12) {
+    return {
+      periodEnd: current.periodEnd,
+      durationMonths: 12,
+      revenueMillionRial: current.revenue,
+      netProfitMillionRial: current.netProfit,
+      capital: current.capital,
+      method: "full_year",
+    };
+  }
+
+  const priorSameYtd = periods.find(
+    (p) =>
+      Number(p.periodEnd.slice(0, 4)) === year - 1 &&
+      Number(p.periodEnd.slice(5, 7)) === month &&
+      p.durationMonths === current.durationMonths,
+  );
+  const priorFullYear = periods.find(
+    (p) =>
+      Number(p.periodEnd.slice(0, 4)) === year - 1 &&
+      p.durationMonths === 12,
+  );
+
+  if (!priorSameYtd || !priorFullYear) return null;
+  if (
+    current.netProfit == null ||
+    priorSameYtd.netProfit == null ||
+    priorFullYear.netProfit == null
+  ) {
+    return null;
+  }
+
+  const netProfit =
+    priorFullYear.netProfit + current.netProfit - priorSameYtd.netProfit;
+
+  const revenue =
+    current.revenue != null &&
+    priorSameYtd.revenue != null &&
+    priorFullYear.revenue != null
+      ? priorFullYear.revenue + current.revenue - priorSameYtd.revenue
+      : null;
+
+  return {
+    periodEnd: current.periodEnd,
+    durationMonths: current.durationMonths,
+    revenueMillionRial: revenue,
+    netProfitMillionRial: netProfit,
+    capital: current.capital,
+    method: `ttm = FY${year - 1} + YTD${current.durationMonths}m(${year}) - YTD${current.durationMonths}m(${year - 1})`,
+  };
+}

@@ -17,6 +17,9 @@ import {
   extractMonthlySalesFull,
   extractJalaliPeriodEnd,
   findIssuerBalanceSheet,
+  fetchLetterSpreadsheet,
+  extractCumulativeIncomeStatement,
+  computeTtm,
   isCodalCoolingDown,
   codalThrottleStatus,
   codalCooldownRemainingMs,
@@ -924,6 +927,180 @@ export async function syncBalanceSheets(
 }
 
 // ─────────────────────────────────────────────────────────────────────────
+// Phase 4d: TTM earnings (trailing twelve months)
+// ─────────────────────────────────────────────────────────────────────────
+/**
+ * Derive trailing-twelve-month earnings from one Codal interim letter.
+ *
+ * Codal prints cumulative year-to-date columns side by side — this year's
+ * YTD, last year's same YTD, and the last full year — so
+ *
+ *     TTM = prior_full_year + current_YTD − prior_year_same_YTD
+ *
+ * needs only a single letter. No browser is involved: these figures live in
+ * the letter's spreadsheet tables, which the plain-fetch path reads.
+ *
+ * ── two gates, both required ────────────────────────────────────
+ * 1. Childs:"false" — Codal files SUBSIDIARY companies' statements under the
+ *    parent's symbol by default. Those parse perfectly while belonging to a
+ *    different legal entity: فولاد's subsidiary letters report a capital of
+ *    10,000 M Rial against the issuer's 1,935,000,000. Using them produced
+ *    P/E values of 125 and 4,684 — plausible-looking and entirely wrong.
+ * 2. The printed capital must equal shares_outstanding / 1000, the same
+ *    fingerprint syncBalanceSheets relies on.
+ *
+ * A symbol that fails either gate is skipped rather than stored. An absent
+ * P/E is recoverable; a wrong one silently corrupts every valuation.
+ */
+export async function syncTtmEarnings(
+  sql: PostgresDb,
+  symbols: string[],
+): Promise<number> {
+  let count = 0;
+
+  await mapWithConcurrency(symbols, 2, async (symbol) => {
+    if (isCodalCoolingDown()) return;
+    try {
+      const rows = await sql<{ shares: string | null }[]>`
+        SELECT shares_outstanding::text AS shares
+        FROM stocks WHERE symbol = ${symbol} LIMIT 1
+      `;
+      const shares = Number(rows[0]?.shares ?? 0);
+      // TSETMC share counts are 1,000-Rial par instruments, so the printed
+      // capital in millions of Rial equals shares / 1000.
+      const expectedCapital = shares > 0 ? shares / 1000 : null;
+      if (expectedCapital == null) {
+        console.log(`  [${symbol}] ✗ no share count`);
+        return;
+      }
+
+      // Childs:"false" restricts the result to the issuer's own filings, so
+      // the subsidiary statements that shadow the parent never appear.
+      const letters = await withRetry(() =>
+        searchLettersDirect(symbol, {
+          LetterType: "6",
+          PageNumber: "1",
+          Childs: "false",
+          Mains: "true",
+        }),
+      );
+
+      // Consolidated first: a holding's standalone statement reports the
+      // parent only and would understate group earnings.
+      const usable = letters.filter(
+        (l) => l.excelUrl && !l.title.includes("اصلاحیه"),
+      );
+      const ordered = [
+        ...usable.filter((l) => l.title.includes("تلفیقی")),
+        ...usable.filter((l) => !l.title.includes("تلفیقی")),
+      ];
+
+      let stored = false;
+      for (const letter of ordered.slice(0, 8)) {
+        let html: string;
+        try {
+          html = await withRetry(() =>
+            fetchLetterSpreadsheet(letter.excelUrl as string),
+          );
+        } catch {
+          continue;
+        }
+
+        const periods = extractCumulativeIncomeStatement(html);
+        if (periods.length === 0) continue;
+
+        const capital =
+          periods.find((p) => p.capital != null)?.capital ?? null;
+        const verified =
+          capital != null &&
+          Math.abs(capital / expectedCapital - 1) < 0.02;
+        if (!verified) {
+          console.log(
+            `  [${symbol}] ✗ income statement not the issuer's (cap=${capital ?? "—"} vs ${expectedCapital})`,
+          );
+          continue;
+        }
+
+        const ttm = computeTtm(periods);
+        if (!ttm || ttm.netProfitMillionRial == null) continue;
+
+        await sql`
+          INSERT INTO ttm_earnings (
+            symbol, period_end, duration_months,
+            ttm_net_profit_million_rial, ttm_revenue_million_rial,
+            capital_million_rial, method, source_url, fetched_at
+          )
+          VALUES (
+            ${symbol}, ${ttm.periodEnd}, ${ttm.durationMonths},
+            ${ttm.netProfitMillionRial}, ${ttm.revenueMillionRial},
+            ${capital}, ${ttm.method},
+            ${letter.url ? `https://www.codal.ir${letter.url}` : null}, NOW()
+          )
+          ON CONFLICT (symbol) DO UPDATE SET
+            period_end = EXCLUDED.period_end,
+            duration_months = EXCLUDED.duration_months,
+            ttm_net_profit_million_rial = EXCLUDED.ttm_net_profit_million_rial,
+            ttm_revenue_million_rial = EXCLUDED.ttm_revenue_million_rial,
+            capital_million_rial = EXCLUDED.capital_million_rial,
+            method = EXCLUDED.method,
+            source_url = EXCLUDED.source_url,
+            fetched_at = NOW()
+        `;
+
+        console.log(
+          `  [${symbol}] ✓ TTM ${ttm.periodEnd} np=${Math.round(ttm.netProfitMillionRial)}M`,
+        );
+        count++;
+        stored = true;
+        break;
+      }
+
+      if (!stored) {
+        console.log(`  [${symbol}] ✗ no issuer-verified TTM earnings`);
+      }
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.log(`  [${symbol}] ✗ ${msg.slice(0, 100)}`);
+    }
+  });
+
+  return count;
+}
+
+/**
+ * Refresh `pe_ttm_ratios` from `v_latest_pe_ttm`.
+ *
+ * Same contract as recomputePs/recomputePa: the view owns the formula, this
+ * table is a copy AdminJS can bind, and DELETE+INSERT share one transaction
+ * so a failed refresh rolls back to the previous snapshot rather than leaving
+ * the panel showing an empty table — which would look identical to every
+ * company losing its earnings.
+ */
+export async function recomputePeTtm(sql: PostgresDb): Promise<number> {
+  const rows = await sql.begin(async (tx) => {
+    await tx`DELETE FROM pe_ttm_ratios`;
+
+    return await tx`
+      INSERT INTO pe_ttm_ratios (
+        symbol, name, sector, earnings_period_end, duration_months,
+        ttm_net_profit_million_rial, ttm_revenue_million_rial, mcap_rial,
+        mcap_date, shares_outstanding, ttm_net_profit_rial, eps_ttm_rials,
+        is_profitable, pe_ttm, computed_at
+      )
+      SELECT
+        symbol, name, sector, earnings_period_end, duration_months,
+        ttm_net_profit_million_rial, ttm_revenue_million_rial, mcap_rial,
+        mcap_date, shares_outstanding, ttm_net_profit_rial, eps_ttm_rials,
+        is_profitable, pe_ttm, NOW()
+      FROM v_latest_pe_ttm
+      RETURNING symbol
+    `;
+  });
+
+  return rows.length;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
 // Phase 4: Forward P/E
 // ─────────────────────────────────────────────────────────────────────────
 export async function recomputeForwardPe(sql: PostgresDb): Promise<number> {
@@ -1708,6 +1885,8 @@ export async function runFullIngest(
   pe: number;
   ps: number;
   pa: number;
+  ttm: number;
+  peTtm: number;
 }> {
   try {
     console.log("=== Phase 0: FX rate (Wallex + Nobitex) ===");
@@ -1737,6 +1916,11 @@ export async function runFullIngest(
     console.log("\n=== Phase 3b: Codal balance sheets ===");
     const balanceSheetCount = await syncBalanceSheets(sql, syms);
 
+    // Codal fetch phase, so it belongs with the other scrapers rather than
+    // with the recompute phases below.
+    console.log("\n=== Phase 3c: Codal TTM earnings ===");
+    const ttmCount = await syncTtmEarnings(sql, syms);
+
     console.log("\n=== Phase 4: Forward P/E ===");
     const peCount = await recomputeForwardPe(sql);
 
@@ -1749,6 +1933,12 @@ export async function runFullIngest(
     console.log("\n=== Phase 4c: P/A snapshot ===");
     const paCount = await recomputePa(sql);
     console.log(`  ✓ pa_ratios refreshed: ${paCount} symbols`);
+
+    // Runs after Phase 3c (TTM earnings) and Phase 1b (market cap), the two
+    // inputs v_latest_pe_ttm reads.
+    console.log("\n=== Phase 4d: P/E (TTM) snapshot ===");
+    const peTtmCount = await recomputePeTtm(sql);
+    console.log(`  ✓ pe_ttm_ratios refreshed: ${peTtmCount} symbols`);
 
     console.log("\n=== Phase 5: Rankings ===");
     await refreshRankings(sql);
@@ -1764,6 +1954,8 @@ export async function runFullIngest(
       pe: peCount,
       ps: psCount,
       pa: paCount,
+      ttm: ttmCount,
+      peTtm: peTtmCount,
     };
   } finally {
     await closeBrowser();
